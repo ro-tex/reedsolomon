@@ -379,20 +379,21 @@ func BenchmarkEncodeReconstruct60MiB(b *testing.B) {
 	})
 }
 
-// TestAVX2MatchesGeneric checks the AVX2 kernel against the pure-Go code for
+// TestSIMDMatchesGeneric checks the SIMD kernels against the pure-Go code for
 // many shard counts, coefficients and lengths, including lengths that are not
 // multiples of the 64-byte block, and lengths big enough to use goroutines.
-func TestAVX2MatchesGeneric(t *testing.T) {
-	if !hasAVX2 {
-		t.Skip("AVX2 not available")
+// Output counts 1-9 cover every kernel width and multi-pass grouping.
+func TestSIMDMatchesGeneric(t *testing.T) {
+	if !hasSIMD {
+		t.Skip("no SIMD kernels on this platform or build")
 	}
-	defer func() { useAVX2 = true }()
+	defer func() { useSIMD = true }()
 
 	rng := rand.New(rand.NewPCG(7, 7))
 	sizes := []int{1, 63, 64, 65, 127, 128, 1000, chunkSize - 1, chunkSize + 65, 3*minBytesPerWorker + 129}
 	for _, k := range []int{1, 2, 3, 10, 17} {
 		for _, size := range sizes {
-			for _, m := range []int{1, 4} {
+			for _, m := range []int{1, 2, 3, 4, 5, 9} {
 				rows := newMatrix(m, k)
 				for r := range rows {
 					for c := range rows[r] {
@@ -410,8 +411,8 @@ func TestAVX2MatchesGeneric(t *testing.T) {
 						inputs[i][j] = byte(rng.Uint32())
 					}
 				}
-				run := func(avx bool) [][]byte {
-					useAVX2 = avx
+				run := func(simd bool) [][]byte {
+					useSIMD = simd
 					outs := make([][]byte, m)
 					for i := range outs {
 						outs[i] = make([]byte, size)
@@ -419,7 +420,7 @@ func TestAVX2MatchesGeneric(t *testing.T) {
 							outs[i][j] = 0xAA // must be overwritten, not XORed into
 						}
 					}
-					codeShards(rows, nil, inputs, outs)
+					codeShards(rows, nil, inputs, outs, 0)
 					return outs
 				}
 				want, got := run(false), run(true)
@@ -428,6 +429,46 @@ func TestAVX2MatchesGeneric(t *testing.T) {
 						t.Fatalf("k=%d m=%d size=%d: output %d differs", k, m, size, i)
 					}
 				}
+			}
+		}
+	}
+}
+
+// TestMaxGoroutines checks that limiting goroutines does not change results.
+func TestMaxGoroutines(t *testing.T) {
+	data := make([]byte, 10*(4*minBytesPerWorker+100))
+	rng := rand.New(rand.NewPCG(3, 3))
+	for i := range data {
+		data[i] = byte(rng.Uint32())
+	}
+	var want [][]byte
+	for _, n := range []int{0, 1, 2, 3, 64, -5} {
+		enc, err := New(10, 4, WithMaxGoroutines(n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if enc.maxGoroutines != max(n, 0) {
+			t.Fatalf("WithMaxGoroutines(%d): maxGoroutines = %d", n, enc.maxGoroutines)
+		}
+		shards, _ := enc.Split(data)
+		if err := enc.Encode(shards); err != nil {
+			t.Fatal(err)
+		}
+		if want == nil {
+			want = cloneShards(shards)
+		}
+		for i := range shards {
+			if !bytes.Equal(shards[i], want[i]) {
+				t.Fatalf("WithMaxGoroutines(%d): shard %d differs", n, i)
+			}
+		}
+		shards[0], shards[5], shards[11] = nil, nil, nil
+		if err := enc.Reconstruct(shards); err != nil {
+			t.Fatal(err)
+		}
+		for i := range shards {
+			if !bytes.Equal(shards[i], want[i]) {
+				t.Fatalf("WithMaxGoroutines(%d): reconstructed shard %d differs", n, i)
 			}
 		}
 	}

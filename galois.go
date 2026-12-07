@@ -88,14 +88,25 @@ func mulSliceXor(c byte, in, out []byte) {
 	}
 }
 
-// useAVX2 selects the AVX2 kernel. It is a variable so tests can compare the
-// assembly against the pure-Go code.
-var useAVX2 = hasAVX2
+//go:generate go run gen_simd.go
 
-// nibbleTables[c] holds the lookup tables for multiplying by c, in the layout
-// mulAddAVX2 expects: bytes 0-15 are c*x and bytes 32-47 are c*(x<<4), for
-// x in 0..15. Each 16-byte table is repeated (bytes 16-31 and 48-63) because
-// the AVX2 shuffle instruction looks up within each 16-byte half separately.
+// maxOutputsPerPass is the most output shards a SIMD kernel computes in one
+// pass over the inputs. More outputs are done in several passes.
+const maxOutputsPerPass = 4
+
+// simdKernel computes len(outs) (1 to maxOutputsPerPass) output shards over
+// bytes [off, off+n) in one pass; n must be a multiple of 64. tables is laid
+// out as described in gen_simd.go.
+type simdKernel func(tables []byte, inputs [][]byte, outs [][]byte, off, n int)
+
+// useSIMD selects the assembly kernels. It is a variable so tests can compare
+// them against the pure-Go code.
+var useSIMD = hasSIMD
+
+// nibbleTables[c] holds the lookup tables for multiplying by c: bytes 0-15 are
+// c*x and bytes 32-47 are c*(x<<4), for x in 0..15. Each 16-byte table is
+// repeated (bytes 16-31 and 48-63) because the AVX2 shuffle instruction looks
+// up within each 16-byte half of a register separately.
 var nibbleTables [256][64]byte
 
 func init() {
@@ -109,19 +120,24 @@ func init() {
 	}
 }
 
-// buildTables returns, for each row, the concatenated nibble tables of its
-// coefficients, ready for mulAddAVX2. It returns nil when AVX2 is not used.
+// buildTables returns the SIMD lookup tables for rows: one table per group
+// of up to maxOutputsPerPass consecutive rows, in the input-major layout the
+// kernels expect. It returns nil when the SIMD kernels are not used.
 func buildTables(rows matrix) [][]byte {
-	if !useAVX2 {
+	if !useSIMD || len(rows) == 0 {
 		return nil
 	}
-	tables := make([][]byte, len(rows))
-	for r, row := range rows {
-		t := make([]byte, 64*len(row))
-		for j, c := range row {
-			copy(t[64*j:], nibbleTables[c][:])
+	var tables [][]byte
+	for g := 0; g < len(rows); g += maxOutputsPerPass {
+		group := rows[g:min(g+maxOutputsPerPass, len(rows))]
+		k := len(group[0])
+		t := make([]byte, 64*k*len(group))
+		for j := range k {
+			for o, row := range group {
+				copy(t[64*(j*len(group)+o):], nibbleTables[row[j]][:])
+			}
 		}
-		tables[r] = t
+		tables = append(tables, t)
 	}
 	return tables
 }
