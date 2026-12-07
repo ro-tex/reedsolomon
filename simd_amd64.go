@@ -17,6 +17,23 @@ func mulAddAVX2x3(tables []byte, inputs [][]byte, outs [][]byte, off, n int)
 //go:noescape
 func mulAddAVX2x4(tables []byte, inputs [][]byte, outs [][]byte, off, n int)
 
+// Non-temporal variants: same contract, but each output must be 32-byte
+// aligned at off. They bypass the cache when writing outputs.
+
+//go:noescape
+func mulAddAVX2NTx1(tables []byte, inputs [][]byte, outs [][]byte, off, n int)
+
+//go:noescape
+func mulAddAVX2NTx2(tables []byte, inputs [][]byte, outs [][]byte, off, n int)
+
+//go:noescape
+func mulAddAVX2NTx3(tables []byte, inputs [][]byte, outs [][]byte, off, n int)
+
+//go:noescape
+func mulAddAVX2NTx4(tables []byte, inputs [][]byte, outs [][]byte, off, n int)
+
+var simdKernelsNT = [maxOutputsPerPass + 1]simdKernel{nil, mulAddAVX2NTx1, mulAddAVX2NTx2, mulAddAVX2NTx3, mulAddAVX2NTx4}
+
 func cpuid(eaxArg, ecxArg uint32) (eax, ebx, ecx, edx uint32)
 
 func xgetbv() (eax, edx uint32)

@@ -330,6 +330,336 @@ input4:
 done4:
 	RET
 
+// func mulAddAVX2NTx1(tables []byte, inputs [][]byte, outs [][]byte, off, n int)
+TEXT ·mulAddAVX2NTx1(SB), NOSPLIT, $0-88
+	MOVQ tables_base+0(FP), R8
+	MOVQ inputs_base+24(FP), R9
+	MOVQ inputs_len+32(FP), R10
+	MOVQ outs_base+48(FP), R13
+	MOVQ off+72(FP), R11
+	MOVQ n+80(FP), CX
+	SHRQ $6, CX
+	JZ   donent1
+	TESTQ R10, R10
+	JZ   donent1
+	MOVQ $15, AX
+	MOVQ AX, X15
+	VPBROADCASTB X15, Y15
+
+blocknt1:
+	VPXOR Y0, Y0, Y0
+	VPXOR Y1, Y1, Y1
+	MOVQ R8, BX
+	MOVQ R9, DX
+	MOVQ R10, R12
+
+inputnt1:
+	MOVQ    (DX), SI
+	VMOVDQU (SI)(R11*1), Y8
+	VMOVDQU 32(SI)(R11*1), Y9
+	VPSRLQ  $4, Y8, Y10
+	VPSRLQ  $4, Y9, Y11
+	VPAND   Y15, Y8, Y8
+	VPAND   Y15, Y9, Y9
+	VPAND   Y15, Y10, Y10
+	VPAND   Y15, Y11, Y11
+	VMOVDQU 0(BX), Y12
+	VMOVDQU 32(BX), Y13
+	VPSHUFB Y8, Y12, Y14
+	VPXOR   Y14, Y0, Y0
+	VPSHUFB Y10, Y13, Y14
+	VPXOR   Y14, Y0, Y0
+	VPSHUFB Y9, Y12, Y14
+	VPXOR   Y14, Y1, Y1
+	VPSHUFB Y11, Y13, Y14
+	VPXOR   Y14, Y1, Y1
+	ADDQ    $64, BX
+	ADDQ    $24, DX
+	DECQ    R12
+	JNZ     inputnt1
+
+	MOVQ    0(R13), AX
+	VMOVNTDQ Y0, (AX)(R11*1)
+	VMOVNTDQ Y1, 32(AX)(R11*1)
+	ADDQ    $64, R11
+	DECQ    CX
+	JNZ     blocknt1
+	SFENCE // order the non-temporal stores before later writes
+	VZEROUPPER
+
+donent1:
+	RET
+
+// func mulAddAVX2NTx2(tables []byte, inputs [][]byte, outs [][]byte, off, n int)
+TEXT ·mulAddAVX2NTx2(SB), NOSPLIT, $0-88
+	MOVQ tables_base+0(FP), R8
+	MOVQ inputs_base+24(FP), R9
+	MOVQ inputs_len+32(FP), R10
+	MOVQ outs_base+48(FP), R13
+	MOVQ off+72(FP), R11
+	MOVQ n+80(FP), CX
+	SHRQ $6, CX
+	JZ   donent2
+	TESTQ R10, R10
+	JZ   donent2
+	MOVQ $15, AX
+	MOVQ AX, X15
+	VPBROADCASTB X15, Y15
+
+blocknt2:
+	VPXOR Y0, Y0, Y0
+	VPXOR Y1, Y1, Y1
+	VPXOR Y2, Y2, Y2
+	VPXOR Y3, Y3, Y3
+	MOVQ R8, BX
+	MOVQ R9, DX
+	MOVQ R10, R12
+
+inputnt2:
+	MOVQ    (DX), SI
+	VMOVDQU (SI)(R11*1), Y8
+	VMOVDQU 32(SI)(R11*1), Y9
+	VPSRLQ  $4, Y8, Y10
+	VPSRLQ  $4, Y9, Y11
+	VPAND   Y15, Y8, Y8
+	VPAND   Y15, Y9, Y9
+	VPAND   Y15, Y10, Y10
+	VPAND   Y15, Y11, Y11
+	VMOVDQU 0(BX), Y12
+	VMOVDQU 32(BX), Y13
+	VPSHUFB Y8, Y12, Y14
+	VPXOR   Y14, Y0, Y0
+	VPSHUFB Y10, Y13, Y14
+	VPXOR   Y14, Y0, Y0
+	VPSHUFB Y9, Y12, Y14
+	VPXOR   Y14, Y1, Y1
+	VPSHUFB Y11, Y13, Y14
+	VPXOR   Y14, Y1, Y1
+	VMOVDQU 64(BX), Y12
+	VMOVDQU 96(BX), Y13
+	VPSHUFB Y8, Y12, Y14
+	VPXOR   Y14, Y2, Y2
+	VPSHUFB Y10, Y13, Y14
+	VPXOR   Y14, Y2, Y2
+	VPSHUFB Y9, Y12, Y14
+	VPXOR   Y14, Y3, Y3
+	VPSHUFB Y11, Y13, Y14
+	VPXOR   Y14, Y3, Y3
+	ADDQ    $128, BX
+	ADDQ    $24, DX
+	DECQ    R12
+	JNZ     inputnt2
+
+	MOVQ    0(R13), AX
+	VMOVNTDQ Y0, (AX)(R11*1)
+	VMOVNTDQ Y1, 32(AX)(R11*1)
+	MOVQ    24(R13), AX
+	VMOVNTDQ Y2, (AX)(R11*1)
+	VMOVNTDQ Y3, 32(AX)(R11*1)
+	ADDQ    $64, R11
+	DECQ    CX
+	JNZ     blocknt2
+	SFENCE // order the non-temporal stores before later writes
+	VZEROUPPER
+
+donent2:
+	RET
+
+// func mulAddAVX2NTx3(tables []byte, inputs [][]byte, outs [][]byte, off, n int)
+TEXT ·mulAddAVX2NTx3(SB), NOSPLIT, $0-88
+	MOVQ tables_base+0(FP), R8
+	MOVQ inputs_base+24(FP), R9
+	MOVQ inputs_len+32(FP), R10
+	MOVQ outs_base+48(FP), R13
+	MOVQ off+72(FP), R11
+	MOVQ n+80(FP), CX
+	SHRQ $6, CX
+	JZ   donent3
+	TESTQ R10, R10
+	JZ   donent3
+	MOVQ $15, AX
+	MOVQ AX, X15
+	VPBROADCASTB X15, Y15
+
+blocknt3:
+	VPXOR Y0, Y0, Y0
+	VPXOR Y1, Y1, Y1
+	VPXOR Y2, Y2, Y2
+	VPXOR Y3, Y3, Y3
+	VPXOR Y4, Y4, Y4
+	VPXOR Y5, Y5, Y5
+	MOVQ R8, BX
+	MOVQ R9, DX
+	MOVQ R10, R12
+
+inputnt3:
+	MOVQ    (DX), SI
+	VMOVDQU (SI)(R11*1), Y8
+	VMOVDQU 32(SI)(R11*1), Y9
+	VPSRLQ  $4, Y8, Y10
+	VPSRLQ  $4, Y9, Y11
+	VPAND   Y15, Y8, Y8
+	VPAND   Y15, Y9, Y9
+	VPAND   Y15, Y10, Y10
+	VPAND   Y15, Y11, Y11
+	VMOVDQU 0(BX), Y12
+	VMOVDQU 32(BX), Y13
+	VPSHUFB Y8, Y12, Y14
+	VPXOR   Y14, Y0, Y0
+	VPSHUFB Y10, Y13, Y14
+	VPXOR   Y14, Y0, Y0
+	VPSHUFB Y9, Y12, Y14
+	VPXOR   Y14, Y1, Y1
+	VPSHUFB Y11, Y13, Y14
+	VPXOR   Y14, Y1, Y1
+	VMOVDQU 64(BX), Y12
+	VMOVDQU 96(BX), Y13
+	VPSHUFB Y8, Y12, Y14
+	VPXOR   Y14, Y2, Y2
+	VPSHUFB Y10, Y13, Y14
+	VPXOR   Y14, Y2, Y2
+	VPSHUFB Y9, Y12, Y14
+	VPXOR   Y14, Y3, Y3
+	VPSHUFB Y11, Y13, Y14
+	VPXOR   Y14, Y3, Y3
+	VMOVDQU 128(BX), Y12
+	VMOVDQU 160(BX), Y13
+	VPSHUFB Y8, Y12, Y14
+	VPXOR   Y14, Y4, Y4
+	VPSHUFB Y10, Y13, Y14
+	VPXOR   Y14, Y4, Y4
+	VPSHUFB Y9, Y12, Y14
+	VPXOR   Y14, Y5, Y5
+	VPSHUFB Y11, Y13, Y14
+	VPXOR   Y14, Y5, Y5
+	ADDQ    $192, BX
+	ADDQ    $24, DX
+	DECQ    R12
+	JNZ     inputnt3
+
+	MOVQ    0(R13), AX
+	VMOVNTDQ Y0, (AX)(R11*1)
+	VMOVNTDQ Y1, 32(AX)(R11*1)
+	MOVQ    24(R13), AX
+	VMOVNTDQ Y2, (AX)(R11*1)
+	VMOVNTDQ Y3, 32(AX)(R11*1)
+	MOVQ    48(R13), AX
+	VMOVNTDQ Y4, (AX)(R11*1)
+	VMOVNTDQ Y5, 32(AX)(R11*1)
+	ADDQ    $64, R11
+	DECQ    CX
+	JNZ     blocknt3
+	SFENCE // order the non-temporal stores before later writes
+	VZEROUPPER
+
+donent3:
+	RET
+
+// func mulAddAVX2NTx4(tables []byte, inputs [][]byte, outs [][]byte, off, n int)
+TEXT ·mulAddAVX2NTx4(SB), NOSPLIT, $0-88
+	MOVQ tables_base+0(FP), R8
+	MOVQ inputs_base+24(FP), R9
+	MOVQ inputs_len+32(FP), R10
+	MOVQ outs_base+48(FP), R13
+	MOVQ off+72(FP), R11
+	MOVQ n+80(FP), CX
+	SHRQ $6, CX
+	JZ   donent4
+	TESTQ R10, R10
+	JZ   donent4
+	MOVQ $15, AX
+	MOVQ AX, X15
+	VPBROADCASTB X15, Y15
+
+blocknt4:
+	VPXOR Y0, Y0, Y0
+	VPXOR Y1, Y1, Y1
+	VPXOR Y2, Y2, Y2
+	VPXOR Y3, Y3, Y3
+	VPXOR Y4, Y4, Y4
+	VPXOR Y5, Y5, Y5
+	VPXOR Y6, Y6, Y6
+	VPXOR Y7, Y7, Y7
+	MOVQ R8, BX
+	MOVQ R9, DX
+	MOVQ R10, R12
+
+inputnt4:
+	MOVQ    (DX), SI
+	VMOVDQU (SI)(R11*1), Y8
+	VMOVDQU 32(SI)(R11*1), Y9
+	VPSRLQ  $4, Y8, Y10
+	VPSRLQ  $4, Y9, Y11
+	VPAND   Y15, Y8, Y8
+	VPAND   Y15, Y9, Y9
+	VPAND   Y15, Y10, Y10
+	VPAND   Y15, Y11, Y11
+	VMOVDQU 0(BX), Y12
+	VMOVDQU 32(BX), Y13
+	VPSHUFB Y8, Y12, Y14
+	VPXOR   Y14, Y0, Y0
+	VPSHUFB Y10, Y13, Y14
+	VPXOR   Y14, Y0, Y0
+	VPSHUFB Y9, Y12, Y14
+	VPXOR   Y14, Y1, Y1
+	VPSHUFB Y11, Y13, Y14
+	VPXOR   Y14, Y1, Y1
+	VMOVDQU 64(BX), Y12
+	VMOVDQU 96(BX), Y13
+	VPSHUFB Y8, Y12, Y14
+	VPXOR   Y14, Y2, Y2
+	VPSHUFB Y10, Y13, Y14
+	VPXOR   Y14, Y2, Y2
+	VPSHUFB Y9, Y12, Y14
+	VPXOR   Y14, Y3, Y3
+	VPSHUFB Y11, Y13, Y14
+	VPXOR   Y14, Y3, Y3
+	VMOVDQU 128(BX), Y12
+	VMOVDQU 160(BX), Y13
+	VPSHUFB Y8, Y12, Y14
+	VPXOR   Y14, Y4, Y4
+	VPSHUFB Y10, Y13, Y14
+	VPXOR   Y14, Y4, Y4
+	VPSHUFB Y9, Y12, Y14
+	VPXOR   Y14, Y5, Y5
+	VPSHUFB Y11, Y13, Y14
+	VPXOR   Y14, Y5, Y5
+	VMOVDQU 192(BX), Y12
+	VMOVDQU 224(BX), Y13
+	VPSHUFB Y8, Y12, Y14
+	VPXOR   Y14, Y6, Y6
+	VPSHUFB Y10, Y13, Y14
+	VPXOR   Y14, Y6, Y6
+	VPSHUFB Y9, Y12, Y14
+	VPXOR   Y14, Y7, Y7
+	VPSHUFB Y11, Y13, Y14
+	VPXOR   Y14, Y7, Y7
+	ADDQ    $256, BX
+	ADDQ    $24, DX
+	DECQ    R12
+	JNZ     inputnt4
+
+	MOVQ    0(R13), AX
+	VMOVNTDQ Y0, (AX)(R11*1)
+	VMOVNTDQ Y1, 32(AX)(R11*1)
+	MOVQ    24(R13), AX
+	VMOVNTDQ Y2, (AX)(R11*1)
+	VMOVNTDQ Y3, 32(AX)(R11*1)
+	MOVQ    48(R13), AX
+	VMOVNTDQ Y4, (AX)(R11*1)
+	VMOVNTDQ Y5, 32(AX)(R11*1)
+	MOVQ    72(R13), AX
+	VMOVNTDQ Y6, (AX)(R11*1)
+	VMOVNTDQ Y7, 32(AX)(R11*1)
+	ADDQ    $64, R11
+	DECQ    CX
+	JNZ     blocknt4
+	SFENCE // order the non-temporal stores before later writes
+	VZEROUPPER
+
+donent4:
+	RET
+
 // func cpuid(eaxArg, ecxArg uint32) (eax, ebx, ecx, edx uint32)
 TEXT ·cpuid(SB), NOSPLIT, $0-24
 	MOVL eaxArg+0(FP), AX

@@ -69,10 +69,27 @@ func header(a *asm, tag string) {
 func genAMD64() []byte {
 	var a asm
 	header(&a, "amd64")
-	for n := 1; n <= maxOutputs; n++ {
+	for _, nt := range []bool{false, true} {
+		for n := 1; n <= maxOutputs; n++ {
+			genAMD64Kernel(&a, n, nt)
+		}
+	}
+	genAMD64CPUID(&a)
+	return a.Bytes()
+}
+
+// genAMD64Kernel emits the kernel for n outputs. With nt, outputs are written
+// with non-temporal stores, which bypass the cache and skip reading the
+// destination first; the outputs must then be 32-byte aligned at off.
+func genAMD64Kernel(a *asm, n int, nt bool) {
+	name, store, p := fmt.Sprintf("mulAddAVX2x%d", n), "VMOVDQU", ""
+	if nt {
+		name, store, p = fmt.Sprintf("mulAddAVX2NTx%d", n), "VMOVNTDQ", "nt"
+	}
+	{
 		a.l("")
-		a.l("// func mulAddAVX2x%d(tables []byte, inputs [][]byte, outs [][]byte, off, n int)", n)
-		a.l("TEXT ·mulAddAVX2x%d(SB), NOSPLIT, $0-88", n)
+		a.l("// func %s(tables []byte, inputs [][]byte, outs [][]byte, off, n int)", name)
+		a.l("TEXT ·%s(SB), NOSPLIT, $0-88", name)
 		a.l("\tMOVQ tables_base+0(FP), R8")
 		a.l("\tMOVQ inputs_base+24(FP), R9")
 		a.l("\tMOVQ inputs_len+32(FP), R10")
@@ -80,14 +97,14 @@ func genAMD64() []byte {
 		a.l("\tMOVQ off+72(FP), R11")
 		a.l("\tMOVQ n+80(FP), CX")
 		a.l("\tSHRQ $6, CX")
-		a.l("\tJZ   done%d", n)
+		a.l("\tJZ   done%s%d", p, n)
 		a.l("\tTESTQ R10, R10")
-		a.l("\tJZ   done%d", n)
+		a.l("\tJZ   done%s%d", p, n)
 		a.l("\tMOVQ $15, AX")
 		a.l("\tMOVQ AX, X15")
 		a.l("\tVPBROADCASTB X15, Y15")
 		a.l("")
-		a.l("block%d:", n)
+		a.l("block%s%d:", p, n)
 		for r := 0; r < 2*n; r++ {
 			a.l("\tVPXOR Y%d, Y%d, Y%d", r, r, r)
 		}
@@ -95,7 +112,7 @@ func genAMD64() []byte {
 		a.l("\tMOVQ R9, DX")
 		a.l("\tMOVQ R10, R12")
 		a.l("")
-		a.l("input%d:", n)
+		a.l("input%s%d:", p, n)
 		a.l("\tMOVQ    (DX), SI")
 		a.l("\tVMOVDQU (SI)(R11*1), Y8")
 		a.l("\tVMOVDQU 32(SI)(R11*1), Y9")
@@ -118,22 +135,28 @@ func genAMD64() []byte {
 		a.l("\tADDQ    $%d, BX", 64*n)
 		a.l("\tADDQ    $24, DX")
 		a.l("\tDECQ    R12")
-		a.l("\tJNZ     input%d", n)
+		a.l("\tJNZ     input%s%d", p, n)
 		a.l("")
 		for o := 0; o < n; o++ {
 			a.l("\tMOVQ    %d(R13), AX", 24*o)
-			a.l("\tVMOVDQU Y%d, (AX)(R11*1)", 2*o)
-			a.l("\tVMOVDQU Y%d, 32(AX)(R11*1)", 2*o+1)
+			a.l("\t%s Y%d, (AX)(R11*1)", store, 2*o)
+			a.l("\t%s Y%d, 32(AX)(R11*1)", store, 2*o+1)
 		}
 		a.l("\tADDQ    $64, R11")
 		a.l("\tDECQ    CX")
-		a.l("\tJNZ     block%d", n)
+		a.l("\tJNZ     block%s%d", p, n)
+		if nt {
+			a.l("\tSFENCE // order the non-temporal stores before later writes")
+		}
 		a.l("\tVZEROUPPER")
 		a.l("")
-		a.l("done%d:", n)
+		a.l("done%s%d:", p, n)
 		a.l("\tRET")
 	}
 
+}
+
+func genAMD64CPUID(a *asm) {
 	a.l("")
 	a.l("// func cpuid(eaxArg, ecxArg uint32) (eax, ebx, ecx, edx uint32)")
 	a.l("TEXT ·cpuid(SB), NOSPLIT, $0-24")
@@ -153,7 +176,6 @@ func genAMD64() []byte {
 	a.l("\tMOVL AX, eax+0(FP)")
 	a.l("\tMOVL DX, edx+4(FP)")
 	a.l("\tRET")
-	return a.Bytes()
 }
 
 // genARM64 emits NEON kernels. TBL returns 0 for indexes >= 16, so the high

@@ -24,11 +24,15 @@
 package reedsolomon
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"runtime"
+	"slices"
 	"sync"
+	"sync/atomic"
+	"unsafe"
 )
 
 // MaxShards is the largest total number of shards (data + parity) supported.
@@ -59,7 +63,7 @@ const chunkSize = 8 * 1024
 
 // minBytesPerWorker is the smallest slice of each shard worth handing to its
 // own goroutine; below it, the goroutine overhead outweighs the gain.
-const minBytesPerWorker = 64 * 1024
+const minBytesPerWorker = 32 * 1024
 
 // Encoder computes parity shards and reconstructs missing shards for a fixed
 // number of data and parity shards.
@@ -75,7 +79,93 @@ type Encoder struct {
 	// maxGoroutines caps how many goroutines one call may use; 0 means
 	// GOMAXPROCS.
 	maxGoroutines int
+
+	// plans caches a decodePlan per pattern of missing shards, so repeated
+	// reconstructions skip the matrix inversion and table building.
+	plansMu sync.RWMutex
+	plans   map[shardMask]*decodePlan
 }
+
+// maxCachedPlans bounds how many decode plans an Encoder keeps. Patterns
+// beyond it are still decoded, just without caching.
+const maxCachedPlans = 256
+
+// shardMask has bit i set when shard i is missing.
+type shardMask [MaxShards / 64]uint64
+
+// decodePlan is everything Reconstruct needs for one pattern of missing
+// shards, apart from the shard data itself.
+type decodePlan struct {
+	inputs        []int    // indexes of the DataShards() present shards read
+	missingData   []int    // indexes of missing data shards
+	dataRows      matrix   // rows of the inverted matrix that rebuild them
+	dataTables    [][]byte // SIMD tables for dataRows
+	missingParity []int    // indexes of missing parity shards
+	parityRows    matrix   // rows of the encoding matrix that rebuild them
+	parityTables  [][]byte // SIMD tables for parityRows
+}
+
+// plan returns the decode plan for the missing shards in mask, from the
+// cache when possible.
+func (e *Encoder) plan(mask shardMask) (*decodePlan, error) {
+	e.plansMu.RLock()
+	p := e.plans[mask]
+	e.plansMu.RUnlock()
+	if p != nil {
+		return p, nil
+	}
+
+	p = &decodePlan{}
+	sub := make(matrix, 0, e.dataShards)
+	for i := 0; i < e.TotalShards() && len(sub) < e.dataShards; i++ {
+		if !mask.has(i) {
+			sub = append(sub, e.matrix[i])
+			p.inputs = append(p.inputs, i)
+		}
+	}
+	for i := range e.dataShards {
+		if mask.has(i) {
+			p.missingData = append(p.missingData, i)
+		}
+	}
+	if len(p.missingData) > 0 {
+		// The chosen present shards were produced by the corresponding rows
+		// of the encoding matrix applied to the data vector:
+		//     sub * data = present
+		// so
+		//     data = sub^-1 * present.
+		inv, err := sub.invert()
+		if err != nil {
+			// Cannot happen for a Cauchy-based matrix; report it rather
+			// than produce garbage.
+			return nil, err
+		}
+		for _, i := range p.missingData {
+			p.dataRows = append(p.dataRows, inv[i])
+		}
+		p.dataTables = buildTables(p.dataRows)
+	}
+	for i := e.dataShards; i < e.TotalShards(); i++ {
+		if mask.has(i) {
+			p.missingParity = append(p.missingParity, i)
+			p.parityRows = append(p.parityRows, e.matrix[i])
+		}
+	}
+	p.parityTables = buildTables(p.parityRows)
+
+	e.plansMu.Lock()
+	if e.plans == nil {
+		e.plans = make(map[shardMask]*decodePlan)
+	}
+	if len(e.plans) < maxCachedPlans {
+		e.plans[mask] = p
+	}
+	e.plansMu.Unlock()
+	return p, nil
+}
+
+func (m *shardMask) set(i int)     { m[i/64] |= 1 << (i % 64) }
+func (m shardMask) has(i int) bool { return m[i/64]&(1<<(i%64)) != 0 }
 
 // An Option configures an Encoder; pass it to New.
 type Option func(*Encoder)
@@ -85,7 +175,7 @@ type Option func(*Encoder)
 // n <= 0, the default, means runtime.GOMAXPROCS(0).
 //
 // Shards are only split between goroutines when each would get at least
-// 64 KiB, so small shards always use one goroutine.
+// 32 KiB, so small shards always use one goroutine.
 func WithMaxGoroutines(n int) Option {
 	return func(e *Encoder) { e.maxGoroutines = max(n, 0) }
 }
@@ -170,22 +260,72 @@ func (e *Encoder) Verify(shards [][]byte) (bool, error) {
 		return true, nil
 	}
 
-	expected := make([][]byte, e.parityShards)
-	buf := make([]byte, e.parityShards*size)
-	for i := range expected {
-		expected[i] = buf[i*size : (i+1)*size]
+	// Recompute the parity a chunk at a time into small pooled buffers and
+	// compare as we go, rather than computing all of it into a new
+	// parity-sized buffer. Stop everywhere at the first mismatch.
+	rows := e.matrix[e.dataShards:]
+	tables := e.parityTables
+	if useSIMD && tables == nil {
+		tables = buildTables(rows)
 	}
-	codeShards(e.matrix[e.dataShards:], e.parityTables, shards[:e.dataShards], expected, e.maxGoroutines)
-
-	for i, want := range expected {
-		got := shards[e.dataShards+i]
-		for j := range want {
-			if want[j] != got[j] {
-				return false, nil
+	data, parity := shards[:e.dataShards], shards[e.dataShards:]
+	var mismatch atomic.Bool
+	forRanges(size, e.maxGoroutines, func(start, end int) {
+		sc := getScratch(e.dataShards, e.parityShards)
+		defer putScratch(sc)
+		for cs := start; cs < end && !mismatch.Load(); cs += chunkSize {
+			ce := min(cs+chunkSize, end)
+			for j, d := range data {
+				sc.ins[j] = d[cs:ce]
+			}
+			for o := range sc.outs {
+				sc.outs[o] = sc.outs[o][:ce-cs]
+			}
+			codeRange(rows, tables, sc.ins, sc.outs, 0, ce-cs)
+			for o, want := range sc.outs {
+				if !bytes.Equal(want, parity[o][cs:ce]) {
+					mismatch.Store(true)
+					return
+				}
 			}
 		}
+	})
+	return !mismatch.Load(), nil
+}
+
+// scratch holds per-goroutine buffers for Verify: one chunk of each parity
+// shard, and slice headers for the current chunk of each data shard.
+type scratch struct {
+	buf  []byte
+	outs [][]byte
+	ins  [][]byte
+}
+
+var scratchPool sync.Pool
+
+// getScratch returns a scratch with m chunk-sized outputs and room for k
+// input headers, reusing pooled memory when possible.
+func getScratch(k, m int) *scratch {
+	sc, _ := scratchPool.Get().(*scratch)
+	if sc == nil {
+		sc = new(scratch)
 	}
-	return true, nil
+	if cap(sc.buf) < m*chunkSize {
+		sc.buf = make([]byte, m*chunkSize)
+	}
+	sc.outs = slices.Grow(sc.outs[:0], m)[:m]
+	for o := range sc.outs {
+		sc.outs[o] = sc.buf[o*chunkSize : (o+1)*chunkSize : (o+1)*chunkSize]
+	}
+	sc.ins = slices.Grow(sc.ins[:0], k)[:k]
+	return sc
+}
+
+// putScratch returns sc to the pool, first dropping its references to the
+// caller's shards so the pool does not keep them alive.
+func putScratch(sc *scratch) {
+	clear(sc.ins)
+	scratchPool.Put(sc)
 }
 
 // Reconstruct rebuilds every missing shard, data and parity.
@@ -229,67 +369,41 @@ func (e *Encoder) reconstruct(shards [][]byte, dataOnly bool) error {
 		return ErrTooFewShards
 	}
 
-	// Step 1: rebuild missing data shards.
-	//
-	// Pick any k present shards. They were produced by the corresponding k
-	// rows of the encoding matrix applied to the data vector:
-	//     sub * data = present
-	// so
-	//     data = sub^-1 * present.
-	dataMissing := false
-	for _, s := range shards[:e.dataShards] {
-		if len(s) == 0 {
-			dataMissing = true
-			break
+	var mask shardMask
+	for i, sh := range shards {
+		if len(sh) == 0 {
+			mask.set(i)
 		}
 	}
-	if dataMissing {
-		sub := make(matrix, 0, e.dataShards)
-		inputs := make([][]byte, 0, e.dataShards)
-		for i, s := range shards {
-			if len(s) == 0 {
-				continue
-			}
-			sub = append(sub, e.matrix[i])
-			inputs = append(inputs, s)
-			if len(sub) == e.dataShards {
-				break
-			}
-		}
-		inv, err := sub.invert()
-		if err != nil {
-			// Cannot happen for a Cauchy-based matrix; report it rather
-			// than produce garbage.
-			return err
-		}
-
-		var rows matrix
-		var outputs [][]byte
-		for i := 0; i < e.dataShards; i++ {
-			if len(shards[i]) == 0 {
-				shards[i] = allocShard(shards[i], size)
-				rows = append(rows, inv[i])
-				outputs = append(outputs, shards[i])
-			}
-		}
-		codeShards(rows, nil, inputs, outputs, e.maxGoroutines)
+	p, err := e.plan(mask)
+	if err != nil {
+		return err
 	}
 
-	if dataOnly {
+	// Step 1: rebuild missing data shards from DataShards() present ones.
+	if len(p.missingData) > 0 {
+		inputs := make([][]byte, len(p.inputs))
+		for j, i := range p.inputs {
+			inputs[j] = shards[i]
+		}
+		outputs := make([][]byte, len(p.missingData))
+		for j, i := range p.missingData {
+			shards[i] = allocShard(shards[i], size)
+			outputs[j] = shards[i]
+		}
+		codeShards(p.dataRows, p.dataTables, inputs, outputs, e.maxGoroutines)
+	}
+	if dataOnly || len(p.missingParity) == 0 {
 		return nil
 	}
 
 	// Step 2: all data is now present; recompute missing parity directly.
-	var rows matrix
-	var outputs [][]byte
-	for i := e.dataShards; i < e.TotalShards(); i++ {
-		if len(shards[i]) == 0 {
-			shards[i] = allocShard(shards[i], size)
-			rows = append(rows, e.matrix[i])
-			outputs = append(outputs, shards[i])
-		}
+	outputs := make([][]byte, len(p.missingParity))
+	for j, i := range p.missingParity {
+		shards[i] = allocShard(shards[i], size)
+		outputs[j] = shards[i]
 	}
-	codeShards(rows, nil, shards[:e.dataShards], outputs, e.maxGoroutines)
+	codeShards(p.parityRows, p.parityTables, shards[:e.dataShards], outputs, e.maxGoroutines)
 	return nil
 }
 
@@ -303,7 +417,7 @@ func (e *Encoder) Split(data []byte) ([][]byte, error) {
 	if len(data) == 0 {
 		return nil, ErrShortData
 	}
-	perShard := (len(data) + e.dataShards - 1) / e.dataShards
+	perShard := e.ShardSize(len(data))
 	buf := make([]byte, perShard*e.TotalShards())
 	copy(buf, data)
 
@@ -313,6 +427,51 @@ func (e *Encoder) Split(data []byte) ([][]byte, error) {
 	}
 	return shards, nil
 }
+
+// SplitInto is like Split, but builds the shards in buf when cap(buf) is at
+// least ShardSize(len(data)) * TotalShards(), so no new memory is allocated
+// for them; otherwise it allocates as Split does. Large data is copied using
+// several goroutines (see WithMaxGoroutines).
+//
+// Use it to split many payloads with one reused buffer. Unlike Split, the
+// parity shards are not zeroed when buf is reused: their contents are
+// unspecified until Encode overwrites them. The shards alias buf.
+func (e *Encoder) SplitInto(buf, data []byte) ([][]byte, error) {
+	if len(data) == 0 {
+		return nil, ErrShortData
+	}
+	perShard := e.ShardSize(len(data))
+	total := perShard * e.TotalShards()
+	if cap(buf) < total {
+		buf = make([]byte, total)
+	}
+	buf = buf[:total]
+	parallelCopy(buf, data, e.maxGoroutines)
+	clear(buf[len(data) : perShard*e.dataShards]) // padding in the last data shard
+
+	shards := make([][]byte, e.TotalShards())
+	for i := range shards {
+		shards[i] = buf[i*perShard : (i+1)*perShard : (i+1)*perShard]
+	}
+	return shards, nil
+}
+
+// ShardSize returns the size of each shard that Split and SplitInto produce
+// for dataLen bytes of data: dataLen / DataShards(), rounded up. Shards of
+// 64 KiB or more are further rounded up to a multiple of 64 bytes (adding
+// under 0.1%), which keeps every shard cache-line aligned and lets the
+// fastest kernels be used.
+func (e *Encoder) ShardSize(dataLen int) int {
+	n := (dataLen + e.dataShards - 1) / e.dataShards
+	if n >= alignShardsFrom {
+		n = (n + 63) &^ 63
+	}
+	return n
+}
+
+// alignShardsFrom is the shard size from which ShardSize rounds up to a
+// multiple of 64 bytes.
+const alignShardsFrom = 64 << 10
 
 // Join writes the first outSize bytes of the concatenated data shards to dst.
 // It is the inverse of Split. All data shards must be present; call
@@ -351,6 +510,32 @@ func (e *Encoder) Join(dst io.Writer, shards [][]byte, outSize int) error {
 	return nil
 }
 
+// AppendJoin appends the first outSize bytes of the concatenated data shards
+// to dst and returns the extended slice, like Join but into memory. It grows
+// dst only if needed, so passing a dst with enough spare capacity avoids
+// allocating, and it copies large shards using several goroutines (see
+// WithMaxGoroutines). All data shards must be present.
+func (e *Encoder) AppendJoin(dst []byte, shards [][]byte, outSize int) ([]byte, error) {
+	if len(shards) < e.dataShards {
+		return dst, ErrShardCount
+	}
+	shards = shards[:e.dataShards]
+	total := 0
+	for _, s := range shards {
+		if len(s) == 0 {
+			return dst, ErrTooFewShards
+		}
+		total += len(s)
+	}
+	if total < outSize {
+		return dst, ErrShortData
+	}
+
+	dst = slices.Grow(dst, outSize)
+	parallelGather(dst[len(dst):len(dst)+outSize], shards, e.maxGoroutines)
+	return dst[:len(dst)+outSize], nil
+}
+
 // codeShards computes outputs[r] = sum_c rows[r][c] * inputs[c] for every r.
 // All inputs and outputs must have the same length. tables, if not nil, must
 // be buildTables(rows); it is built here when needed and not supplied.
@@ -364,25 +549,51 @@ func codeShards(rows matrix, tables [][]byte, inputs, outputs [][]byte, maxGorou
 	if useSIMD && tables == nil {
 		tables = buildTables(rows)
 	}
-	size := len(inputs[0])
+	forRanges(len(inputs[0]), maxGoroutines, func(start, end int) {
+		codeRange(rows, tables, inputs, outputs, start, end)
+	})
+}
 
+// forRanges splits [0, size) into ranges of whole chunks, each at least
+// minBytesPerWorker long, and calls fn on each: on up to maxGoroutines
+// goroutines (0 means GOMAXPROCS), or directly when there is only one range.
+func forRanges(size, maxGoroutines int, fn func(start, end int)) {
 	if maxGoroutines <= 0 {
 		maxGoroutines = runtime.GOMAXPROCS(0)
 	}
 	workers := min(maxGoroutines, size/minBytesPerWorker)
 	if workers <= 1 {
-		codeRange(rows, tables, inputs, outputs, 0, size)
+		fn(0, size)
 		return
 	}
-	// Give each goroutine a whole number of chunks.
 	per := (size + workers - 1) / workers
 	per = (per + chunkSize - 1) / chunkSize * chunkSize
 	var wg sync.WaitGroup
 	for start := 0; start < size; start += per {
 		end := min(start+per, size)
-		wg.Go(func() { codeRange(rows, tables, inputs, outputs, start, end) })
+		wg.Go(func() { fn(start, end) })
 	}
 	wg.Wait()
+}
+
+// ntMinShardSize is the shard size from which outputs are written with
+// non-temporal stores, when available. Below it, the outputs are likely to be
+// read again soon (by the caller, or by Verify) and are better left in cache.
+var ntMinShardSize = 1 << 20
+
+// useNT reports whether to write outs with the non-temporal kernel at offset
+// off: the kernel must exist, the shards must be large, and every output must
+// be 32-byte aligned at off.
+func useNT(outs [][]byte, off int) bool {
+	if simdKernelsNT[len(outs)] == nil || len(outs[0]) < ntMinShardSize {
+		return false
+	}
+	for _, o := range outs {
+		if (uintptr(unsafe.Pointer(unsafe.SliceData(o)))+uintptr(off))%32 != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // codeRange does the work of codeShards for bytes [start, end) of each shard.
@@ -394,7 +605,11 @@ func codeRange(rows matrix, tables [][]byte, inputs, outputs [][]byte, start, en
 			if n := (ce - cs) &^ 63; n > 0 {
 				for g, t := range tables {
 					outs := outputs[g*maxOutputsPerPass : min((g+1)*maxOutputsPerPass, len(outputs))]
-					simdKernels[len(outs)](t, inputs, outs, cs, n)
+					kernel := simdKernels[len(outs)]
+					if useNT(outs, cs) {
+						kernel = simdKernelsNT[len(outs)]
+					}
+					kernel(t, inputs, outs, cs, n)
 				}
 				i += n
 			}
@@ -411,6 +626,69 @@ func codeRange(rows matrix, tables [][]byte, inputs, outputs [][]byte, start, en
 				mulSliceXor(row[c], inputs[c][i:ce], o)
 			}
 		}
+	}
+}
+
+// minCopyPerWorker is the smallest piece of a copy worth giving its own
+// goroutine.
+const minCopyPerWorker = 256 << 10
+
+// parallelCopy copies src into dst like copy, splitting large copies between
+// up to maxGoroutines goroutines (0 means GOMAXPROCS).
+func parallelCopy(dst, src []byte, maxGoroutines int) {
+	n := min(len(dst), len(src))
+	if maxGoroutines <= 0 {
+		maxGoroutines = runtime.GOMAXPROCS(0)
+	}
+	workers := min(maxGoroutines, n/minCopyPerWorker)
+	if workers <= 1 {
+		copy(dst, src)
+		return
+	}
+	per := (n + workers - 1) / workers
+	var wg sync.WaitGroup
+	for start := 0; start < n; start += per {
+		end := min(start+per, n)
+		wg.Go(func() { copy(dst[start:end], src[start:end]) })
+	}
+	wg.Wait()
+}
+
+// parallelGather fills dst with the start of the concatenation of srcs,
+// splitting the copy between up to maxGoroutines goroutines (0 means
+// GOMAXPROCS). The srcs together must hold at least len(dst) bytes.
+func parallelGather(dst []byte, srcs [][]byte, maxGoroutines int) {
+	if maxGoroutines <= 0 {
+		maxGoroutines = runtime.GOMAXPROCS(0)
+	}
+	workers := min(maxGoroutines, len(dst)/minCopyPerWorker)
+	if workers <= 1 {
+		gather(dst, srcs, 0)
+		return
+	}
+	per := (len(dst) + workers - 1) / workers
+	var wg sync.WaitGroup
+	for start := 0; start < len(dst); start += per {
+		end := min(start+per, len(dst))
+		wg.Go(func() { gather(dst[start:end], srcs, start) })
+	}
+	wg.Wait()
+}
+
+// gather fills dst with bytes [off, off+len(dst)) of the concatenation of
+// srcs.
+func gather(dst []byte, srcs [][]byte, off int) {
+	for _, s := range srcs {
+		if len(dst) == 0 {
+			return
+		}
+		if off >= len(s) {
+			off -= len(s)
+			continue
+		}
+		n := copy(dst, s[off:])
+		dst = dst[n:]
+		off = 0
 	}
 }
 

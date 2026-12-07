@@ -20,4 +20,7 @@ func mulAddNEONx4(tables []byte, inputs [][]byte, outs [][]byte, off, n int)
 var simdKernels = [maxOutputsPerPass + 1]simdKernel{nil, mulAddNEONx1, mulAddNEONx2, mulAddNEONx3, mulAddNEONx4}
 
 // hasSIMD is always true: NEON (Advanced SIMD) is mandatory on arm64.
+// simdKernelsNT is empty: non-temporal kernels exist only for amd64.
+var simdKernelsNT [maxOutputsPerPass + 1]simdKernel
+
 const hasSIMD = true
