@@ -87,3 +87,41 @@ func mulSliceXor(c byte, in, out []byte) {
 		}
 	}
 }
+
+// useAVX2 selects the AVX2 kernel. It is a variable so tests can compare the
+// assembly against the pure-Go code.
+var useAVX2 = hasAVX2
+
+// nibbleTables[c] holds the lookup tables for multiplying by c, in the layout
+// mulAddAVX2 expects: bytes 0-15 are c*x and bytes 32-47 are c*(x<<4), for
+// x in 0..15. Each 16-byte table is repeated (bytes 16-31 and 48-63) because
+// the AVX2 shuffle instruction looks up within each 16-byte half separately.
+var nibbleTables [256][64]byte
+
+func init() {
+	for c := range 256 {
+		for x := range 16 {
+			lo := mulTable[c][x]
+			hi := mulTable[c][x<<4]
+			nibbleTables[c][x], nibbleTables[c][16+x] = lo, lo
+			nibbleTables[c][32+x], nibbleTables[c][48+x] = hi, hi
+		}
+	}
+}
+
+// buildTables returns, for each row, the concatenated nibble tables of its
+// coefficients, ready for mulAddAVX2. It returns nil when AVX2 is not used.
+func buildTables(rows matrix) [][]byte {
+	if !useAVX2 {
+		return nil
+	}
+	tables := make([][]byte, len(rows))
+	for r, row := range rows {
+		t := make([]byte, 64*len(row))
+		for j, c := range row {
+			copy(t[64*j:], nibbleTables[c][:])
+		}
+		tables[r] = t
+	}
+	return tables
+}

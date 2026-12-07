@@ -27,6 +27,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
+	"sync"
 )
 
 // MaxShards is the largest total number of shards (data + parity) supported.
@@ -51,8 +53,13 @@ var (
 )
 
 // chunkSize is how many bytes of each shard are processed per pass. Working
-// in chunks keeps the input and output slices in cache when shards are large.
-const chunkSize = 32 * 1024
+// in chunks keeps the input slices in cache while every output is computed
+// from them. It must be a multiple of 64, the AVX2 kernel's block size.
+const chunkSize = 8 * 1024
+
+// minBytesPerWorker is the smallest slice of each shard worth handing to its
+// own goroutine; below it, the goroutine overhead outweighs the gain.
+const minBytesPerWorker = 64 * 1024
 
 // Encoder computes parity shards and reconstructs missing shards for a fixed
 // number of data and parity shards.
@@ -62,6 +69,9 @@ type Encoder struct {
 	// matrix is the (data+parity) x data encoding matrix. Row i, multiplied
 	// by the vector of data shards, gives shard i.
 	matrix matrix
+	// parityTables are the AVX2 lookup tables for the parity rows of
+	// matrix, built once since every Encode uses them. Nil without AVX2.
+	parityTables [][]byte
 }
 
 // New returns an Encoder for dataShards data shards and parityShards parity
@@ -71,10 +81,12 @@ func New(dataShards, parityShards int) (*Encoder, error) {
 	if dataShards < 1 || parityShards < 0 || dataShards+parityShards > MaxShards {
 		return nil, fmt.Errorf("%w: data=%d parity=%d", ErrInvalidShardCount, dataShards, parityShards)
 	}
+	m := buildEncodingMatrix(dataShards, parityShards)
 	return &Encoder{
 		dataShards:   dataShards,
 		parityShards: parityShards,
-		matrix:       buildEncodingMatrix(dataShards, parityShards),
+		matrix:       m,
+		parityTables: buildTables(m[dataShards:]),
 	}, nil
 }
 
@@ -115,7 +127,7 @@ func (e *Encoder) Encode(shards [][]byte) error {
 			return ErrShardSize
 		}
 	}
-	codeShards(e.matrix[e.dataShards:], shards[:e.dataShards], shards[e.dataShards:])
+	codeShards(e.matrix[e.dataShards:], e.parityTables, shards[:e.dataShards], shards[e.dataShards:])
 	return nil
 }
 
@@ -143,7 +155,7 @@ func (e *Encoder) Verify(shards [][]byte) (bool, error) {
 	for i := range expected {
 		expected[i] = buf[i*size : (i+1)*size]
 	}
-	codeShards(e.matrix[e.dataShards:], shards[:e.dataShards], expected)
+	codeShards(e.matrix[e.dataShards:], e.parityTables, shards[:e.dataShards], expected)
 
 	for i, want := range expected {
 		got := shards[e.dataShards+i]
@@ -240,7 +252,7 @@ func (e *Encoder) reconstruct(shards [][]byte, dataOnly bool) error {
 				outputs = append(outputs, shards[i])
 			}
 		}
-		codeShards(rows, inputs, outputs)
+		codeShards(rows, nil, inputs, outputs)
 	}
 
 	if dataOnly {
@@ -257,7 +269,7 @@ func (e *Encoder) reconstruct(shards [][]byte, dataOnly bool) error {
 			outputs = append(outputs, shards[i])
 		}
 	}
-	codeShards(rows, shards[:e.dataShards], outputs)
+	codeShards(rows, nil, shards[:e.dataShards], outputs)
 	return nil
 }
 
@@ -320,20 +332,56 @@ func (e *Encoder) Join(dst io.Writer, shards [][]byte, outSize int) error {
 }
 
 // codeShards computes outputs[r] = sum_c rows[r][c] * inputs[c] for every r.
-// All inputs and outputs must have the same length.
-func codeShards(rows matrix, inputs, outputs [][]byte) {
+// All inputs and outputs must have the same length. tables, if not nil, must
+// be buildTables(rows); it is built here when needed and not supplied.
+//
+// Large shards are split into ranges processed by separate goroutines.
+func codeShards(rows matrix, tables [][]byte, inputs, outputs [][]byte) {
 	if len(outputs) == 0 {
 		return
 	}
+	if useAVX2 && tables == nil {
+		tables = buildTables(rows)
+	}
 	size := len(inputs[0])
-	for start := 0; start < size; start += chunkSize {
-		end := min(start+chunkSize, size)
+
+	workers := min(runtime.GOMAXPROCS(0), size/minBytesPerWorker)
+	if workers <= 1 {
+		codeRange(rows, tables, inputs, outputs, 0, size)
+		return
+	}
+	// Give each goroutine a whole number of chunks.
+	per := (size + workers - 1) / workers
+	per = (per + chunkSize - 1) / chunkSize * chunkSize
+	var wg sync.WaitGroup
+	for start := 0; start < size; start += per {
+		end := min(start+per, size)
+		wg.Go(func() { codeRange(rows, tables, inputs, outputs, start, end) })
+	}
+	wg.Wait()
+}
+
+// codeRange does the work of codeShards for bytes [start, end) of each shard.
+func codeRange(rows matrix, tables [][]byte, inputs, outputs [][]byte, start, end int) {
+	for cs := start; cs < end; cs += chunkSize {
+		ce := min(cs+chunkSize, end)
 		for r, out := range outputs {
+			i := cs
+			if useAVX2 {
+				if n := (ce - cs) &^ 63; n > 0 {
+					mulAddAVX2(tables[r], inputs, out, cs, n)
+					i += n
+				}
+			}
+			if i == ce {
+				continue
+			}
+			// Pure Go: all bytes without AVX2, else the last < 64 bytes.
 			row := rows[r]
-			o := out[start:end]
-			mulSlice(row[0], inputs[0][start:end], o)
+			o := out[i:ce]
+			mulSlice(row[0], inputs[0][i:ce], o)
 			for c := 1; c < len(inputs); c++ {
-				mulSliceXor(row[c], inputs[c][start:end], o)
+				mulSliceXor(row[c], inputs[c][i:ce], o)
 			}
 		}
 	}

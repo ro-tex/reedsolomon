@@ -6,8 +6,8 @@
 > it for data you care about. For real use, consider a mature library such as
 > [klauspost/reedsolomon](https://github.com/klauspost/reedsolomon).
 
-A pure-Go implementation of Reed-Solomon erasure coding. It needs only the Go
-standard library.
+A Go implementation of Reed-Solomon erasure coding, with an AVX2 assembly
+kernel on amd64. It needs only the Go standard library.
 
 Data is split into `k` data shards, and `m` parity shards are computed from
 them. Any `k` of the `k + m` shards are enough to rebuild the original data,
@@ -54,8 +54,9 @@ An `Encoder` can be shared between goroutines.
 - This is an *erasure* code: it rebuilds shards that you know are missing.
   `Verify` can tell that shards don't match, but not which shard is wrong.
   Store a checksum for each shard if you need to find a corrupted one.
-- The core loop uses plain table lookups with no SIMD, so expect a few hundred
-  MB/s rather than several GB/s.
+- Only amd64 CPUs with AVX2 get the assembly kernel. Other CPUs, including
+  arm64 (such as Apple Silicon), use the pure-Go code, which is roughly 15-20
+  times slower per core. Building with `-tags purego` forces the pure-Go code.
 
 ## How it works
 
@@ -65,6 +66,29 @@ An `Encoder` can be shared between goroutines.
   inverted, which is why any `k` shards are enough to recover the data.
 - To reconstruct, the code inverts the rows for `k` surviving shards to rebuild
   the missing data shards, then recomputes any missing parity from the data.
+
+## Performance
+
+- **AVX2 kernel** (`galois_amd64.s`): multiplies 32 bytes per instruction by
+  looking up the low and high 4 bits of each byte in two 16-entry tables
+  (`VPSHUFB`). Each 64-byte block of an output is built in registers across
+  all inputs and stored once.
+- **Cache-sized chunks**: shards are processed 8 KiB at a time, so the inputs
+  stay in cache while every output is computed from them.
+- **Multiple cores**: shards of 128 KiB or more are split into ranges
+  processed by separate goroutines, up to `GOMAXPROCS`.
+
+Measured on a 4-core Intel i5-8279U (2019 MacBook Pro), 60 MiB of data with 10
+data + 4 parity shards:
+
+| | Pure Go, 1 core | AVX2, 1 core | AVX2, 8 threads |
+|---|---|---|---|
+| Encode | ~200–300 MB/s | ~4.8 GB/s | ~9–16 GB/s |
+| Reconstruct (4 data shards lost) | ~150–290 MB/s | ~4.7 GB/s | ~12–16 GB/s |
+
+The multi-core figures vary between runs, probably because the laptop
+throttles as it heats up. At that speed the work is limited mostly by memory
+bandwidth rather than computation.
 
 ## Demo
 

@@ -378,3 +378,57 @@ func BenchmarkEncodeReconstruct60MiB(b *testing.B) {
 		}
 	})
 }
+
+// TestAVX2MatchesGeneric checks the AVX2 kernel against the pure-Go code for
+// many shard counts, coefficients and lengths, including lengths that are not
+// multiples of the 64-byte block, and lengths big enough to use goroutines.
+func TestAVX2MatchesGeneric(t *testing.T) {
+	if !hasAVX2 {
+		t.Skip("AVX2 not available")
+	}
+	defer func() { useAVX2 = true }()
+
+	rng := rand.New(rand.NewPCG(7, 7))
+	sizes := []int{1, 63, 64, 65, 127, 128, 1000, chunkSize - 1, chunkSize + 65, 3*minBytesPerWorker + 129}
+	for _, k := range []int{1, 2, 3, 10, 17} {
+		for _, size := range sizes {
+			for _, m := range []int{1, 4} {
+				rows := newMatrix(m, k)
+				for r := range rows {
+					for c := range rows[r] {
+						rows[r][c] = byte(rng.Uint32())
+					}
+				}
+				rows[0][0] = 0 // make sure 0 and 1 coefficients are covered
+				if k > 1 {
+					rows[0][1] = 1
+				}
+				inputs := make([][]byte, k)
+				for i := range inputs {
+					inputs[i] = make([]byte, size)
+					for j := range inputs[i] {
+						inputs[i][j] = byte(rng.Uint32())
+					}
+				}
+				run := func(avx bool) [][]byte {
+					useAVX2 = avx
+					outs := make([][]byte, m)
+					for i := range outs {
+						outs[i] = make([]byte, size)
+						for j := range outs[i] {
+							outs[i][j] = 0xAA // must be overwritten, not XORed into
+						}
+					}
+					codeShards(rows, nil, inputs, outs)
+					return outs
+				}
+				want, got := run(false), run(true)
+				for i := range want {
+					if !bytes.Equal(want[i], got[i]) {
+						t.Fatalf("k=%d m=%d size=%d: output %d differs", k, m, size, i)
+					}
+				}
+			}
+		}
+	}
+}
